@@ -1,0 +1,23 @@
+# Fails a pull request whose new tests would have passed without its code change.
+# Python projects tested with pytest. To make it required, remove `advisory: true`.
+version: 1
+environment:
+  packages: [bash, git, python-3.13, py3.13-pip]
+
+checks:
+  new-tests:
+    description: Runs new and changed tests against the old code. A test that still passes proves nothing.
+    shell: bash
+    script: |
+      set -eo pipefail
+      python3.13 -m venv /var/tmp/venv
+      . /var/tmp/venv/bin/activate
+      pip install --quiet pytest
+      # Change these lines if your project installs its dependencies another way
+      if [ -f requirements.txt ]; then pip install --quiet -r requirements.txt; fi
+      if [ -f pyproject.toml ] || [ -f setup.py ]; then pip install --quiet .; fi
+      python .chainguard/prove-it/prove_it.py
+    advisory: true
+    timeout: 15m
+    network:
+      egress: [pypi.org, files.pythonhosted.org]
