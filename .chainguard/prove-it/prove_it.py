@@ -10,12 +10,16 @@ it empties the new functions instead: once so they return None, and once so they
 return a meaningless object. Tests that can't tell the difference prove nothing.
 
 Usage: prove_it.py [BASE]      BASE defaults to $CHAINGUARD_BASE_REVISION
-Set PROVE_IT_STRICT=1 to fail when any new test proves nothing.
+It fails when no added test proves the change. Edited tests only get a warning,
+because cleanups often touch tests without changing what the code does.
+Set PROVE_IT_STRICT=1 to fail when any added or edited test proves nothing.
 Put "prove-it: ok" in a comment inside a test to leave that test out.
 """
 import ast
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,6 +47,27 @@ def is_test_support(path):
     return parts[-1] == "conftest.py" or any(p in ("test", "tests") for p in parts[:-1])
 
 
+def without_docstrings(tree):
+    """The code as text, so that comments, formatting and docstrings don't count as changes."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and ast.get_docstring(node):
+            node.body = node.body[1:] or [ast.Pass()]
+    return ast.dump(tree)
+
+
+def same_code(base, path):
+    return without_docstrings(ast.parse(git("show", f"{base}:{path}"))) == \
+        without_docstrings(ast.parse(git("show", f"HEAD:{path}")))
+
+
+def copy_generated_files(tree):
+    """Installing a project can create ignored files it needs, such as _version.py or compiled modules."""
+    folders = {os.path.dirname(f) for f in git("ls-files", "-z").split("\0") if f.endswith(".py")}
+    for path in git("ls-files", "-z", "--others", "--ignored", "--exclude-standard").split("\0"):
+        if path.endswith((".py", ".so", ".pyd")) and os.path.dirname(path) in folders:
+            shutil.copy2(path, tree / path)
+
+
 def test_functions(source):
     """{(class path, name): (line, fingerprint, ignored)} for every test in a file."""
     found, lines = {}, source.splitlines()
@@ -53,19 +78,28 @@ def test_functions(source):
                 walk(child, owner + (child.name,))
             elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test"):
                 body = "\n".join(lines[child.lineno - 1:child.end_lineno])
-                found[(".".join(owner), child.name)] = (child.lineno, ast.dump(child), "prove-it: ok" in body)
+                found[(".".join(owner), child.name)] = (child.lineno, without_docstrings(child), "prove-it: ok" in body)
 
     walk(ast.parse(source), ())
     return found
 
 
 def changed_tests(base, status, path):
+    """{(file, class path, name): (line, whether the test is new)}"""
     new = test_functions(git("show", f"HEAD:{path}"))
     old = test_functions(git("show", f"{base}:{path}")) if status != "A" else {}
-    return {(path, *key): line for key, (line, body, ignored) in new.items()
+    return {(path, *key): (line, key not in old) for key, (line, body, ignored) in new.items()
             if not ignored and (key not in old or old[key][1] != body)}
 
 
+# A pytest plugin that runs only the tests we ask for, so big test files stay quick
+SELECT_MODULE = """import json, os
+def pytest_collection_modifyitems(config, items):
+    wanted = set(json.loads(os.environ["PROVE_IT_TESTS"]))
+    keep = [i for i in items if i.nodeid.split("[")[0] in wanted]
+    config.hook.pytest_deselected(items=[i for i in items if i.nodeid.split("[")[0] not in wanted])
+    items[:] = keep
+"""
 STUB_MODULE = """import os
 def value():
     with open(os.environ["PROVE_IT_CALLS"], "a", encoding="utf-8") as log:
@@ -111,14 +145,13 @@ def test_new_code(base, source, tree, tests):
     git("checkout", "HEAD", "--", ".", cwd=tree)
     if not empty_new_functions(base, source, tree):
         return {}
-    files = sorted({key[0] for key in tests})
     passed, called = {}, set()
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, "_prove_it_stub.py").write_text(STUB_MODULE, encoding="utf-8")
         for stub in ("none", "object"):
             log = Path(tmp, stub)
             print(f"== With the new functions emptied, returning {stub}")
-            results = run_tests(tree, files, PROVE_IT_STUB=stub, PROVE_IT_CALLS=str(log), PYTHONPATH=tmp)
+            results = run_tests(tree, tests, PROVE_IT_STUB=stub, PROVE_IT_CALLS=str(log), PYTHONPATH=tmp)
             passed[stub] = {key: results[key] == "pass" for key in tests if key in results}
             for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
                 parts = line.rsplit(" (", 1)[0].split("[")[0].split("::")
@@ -131,17 +164,19 @@ def test_new_code(base, source, tree, tests):
     return {k: "nothing" if all(p[k] for p in passed.values()) or fooled else "proven" for k in judged}
 
 
-def run_tests(tree, files, **extra):
+def run_tests(tree, tests, **extra):
     """Run pytest and return {(file, class path, name): 'pass' | 'fail' | 'missing-code' | 'skip'}."""
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp, "report.xml")
-        paths = [str(tree), str(Path(tree, "src")), extra.pop("PYTHONPATH", ""), os.environ.get("PYTHONPATH", "")]
-        env = {**os.environ, **extra, "PYTHONDONTWRITEBYTECODE": "1",
+        Path(tmp, "_prove_it_select.py").write_text(SELECT_MODULE, encoding="utf-8")
+        node_ids = ["::".join([file, *owner.split("."), name] if owner else [file, name]) for file, owner, name in tests]
+        paths = [str(tree), str(Path(tree, "src")), tmp, extra.pop("PYTHONPATH", ""), os.environ.get("PYTHONPATH", "")]
+        env = {**os.environ, **extra, "PYTHONDONTWRITEBYTECODE": "1", "PROVE_IT_TESTS": json.dumps(node_ids),
                # Import this tree's code, not a copy installed from the pull request
                "PYTHONPATH": os.pathsep.join(p for p in paths if p)}
-        r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "_prove_it_select",
                             "--continue-on-collection-errors", "-o", "junit_family=xunit1",
-                            f"--junitxml={report}", *files],
+                            f"--junitxml={report}", *sorted({key[0] for key in tests})],
                            cwd=tree, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
         print(r.stdout[-6000:], r.stderr[-2000:])
         if not report.exists():
@@ -187,35 +222,36 @@ def main():
         if status != "D" and is_test_file(path):
             tests.update(changed_tests(base, status, path))
     source = [(s, p) for s, p in changes
-              if not is_test_file(p) and not is_test_support(p) and not p.startswith(".chainguard/")]
+              if not is_test_file(p) and not is_test_support(p) and not p.startswith(".chainguard/")
+              and not (s == "M" and same_code(base, p))]
     if not tests or not source:
         summary("Skipped, this pull request doesn't change both Python code and tests")
         return 0
 
-    files = sorted({key[0] for key in tests})
     with tempfile.TemporaryDirectory() as tmp:
         tree = Path(tmp, "tree")
         git("worktree", "add", "--detach", str(tree), "HEAD")
         try:
+            copy_generated_files(tree)
             print("== With the change")
-            after = run_tests(tree, files)
+            after = run_tests(tree, tests)
             for status, path in source:
                 if status == "A":
                     (tree / path).unlink()
                 else:
                     git("checkout", base, "--", path, cwd=tree)
             print("== Without the change")
-            before = run_tests(tree, files)
+            before = run_tests(tree, tests)
             unclear = [k for k in tests if after.get(k) == "pass" and before.get(k) not in ("pass", "fail")]
             new_code = test_new_code(base, source, tree, unclear) if unclear else {}
         finally:
             git("worktree", "remove", "--force", str(tree))
 
-    proven, nothing, empty, unclear, broken = [], [], [], [], []
-    for key in sorted(tests, key=lambda k: (k[0], tests[k])):
+    proven, nothing, empty, unclear, broken, skipped = [], [], [], [], [], []
+    for key in sorted(tests, key=lambda k: (k[0], tests[k][0])):
         if after.get(key) == "skip":
-            continue
-        if after.get(key) != "pass":
+            skipped.append(key)
+        elif after.get(key) != "pass":
             broken.append(key)
         elif before.get(key) == "pass":
             nothing.append(key)
@@ -225,28 +261,34 @@ def main():
             {"proven": proven, "nothing": empty}.get(new_code.get(key), unclear).append(key)
 
     strict = os.environ.get("PROVE_IT_STRICT") == "1"
-    failed = bool(broken or ((nothing or empty) and (strict or not (proven or unclear))))
+    failed = bool(broken or (strict and (nothing or empty))
+                  or (any(tests[k][1] for k in nothing + empty) and not (proven or unclear)))
     notes = []
     for key in broken:
-        notes.append(("error", key, "This test doesn't pass on the pull request, so it can't prove the change works."))
+        notes.append(("error", key, "This test doesn't pass on the pull request, so it can't prove the change works."
+                      if key in after else "This test couldn't be loaded. Check that the project's dependencies are installed."))
     for key in nothing:
-        notes.append(("error" if failed else "warning", key,
+        notes.append(("error" if failed and (strict or tests[key][1]) else "warning", key,
                       "This test still passes when the code change is removed, so it doesn't test the change. "
                       "Assert the behaviour that is different now, then check that the test fails on the old code."))
     for key in empty:
-        notes.append(("error" if failed else "warning", key,
+        notes.append(("error" if failed and (strict or tests[key][1]) else "warning", key,
                       "This test still passes when the new functions it calls are emptied, so it doesn't test what they do. "
                       "Assert the exact result you expect, such as == 7 instead of is not None."))
     for level, (path, _, name), message in notes[:MAX_ANNOTATIONS]:
-        print(f"::{level} file={path},line={tests[path, _, name]},title={name}::{message}")
+        print(f"::{level} file={path},line={tests[path, _, name][0]},title={name}::{message}")
 
     def listed(label, keys):
-        return [f"- {label}: `{k[0]}:{tests[k]}` {k[2]}" for k in keys]
+        return [f"- {label}: `{k[0]}:{tests[k][0]}` {k[2]}{'' if tests[k][1] else ' (edited)'}" for k in keys]
+    if len(skipped) == len(tests):
+        summary("Skipped, pytest skipped every changed test", listed("Skipped", skipped))
+        return 0
     summary("failed" if failed else "passed", [
         f"{len(proven)} proven, {len(nothing) + len(empty)} prove nothing, {len(unclear)} unclear, {len(broken)} not passing", "",
         *listed("✅ Proves the change", proven), *listed("❌ Passes without the change", nothing),
         *listed("❌ Passes with the new functions emptied", empty),
-        *listed("❔ Uses new code, but couldn't be judged", unclear), *listed("⚠️ Doesn't pass on this pull request", broken)])
+        *listed("❔ Uses new code, but couldn't be judged", unclear), *listed("⚠️ Doesn't pass on this pull request", broken),
+        *listed("Skipped by pytest", skipped)])
     return int(failed)
 
 
