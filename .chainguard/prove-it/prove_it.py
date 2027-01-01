@@ -5,8 +5,8 @@ Runs the new and changed tests twice: on the pull request, then with the source
 files put back to how they were on the base branch. A test that passes both
 times would have passed without the change, so it proves nothing about it.
 
-Tests for functions the pull request adds can't run on the old code. For those,
-it empties the new functions instead: once so they return None, and once so they
+Tests for functions the pull request adds, or now calls with different arguments,
+can't run on the old code. For those, it empties the functions instead: once so they return None, and once so they
 return a meaningless object. Tests that can't tell the difference prove nothing.
 
 Usage: prove_it.py [BASE]      BASE defaults to $CHAINGUARD_BASE_REVISION
@@ -26,7 +26,10 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-MISSING_CODE = re.compile(r"\b(?:ImportError|ModuleNotFoundError|NameError)\b|\bAttributeError: (?!'NoneType')")
+# Errors that mean the old code can't run the test at all, which says nothing about the test
+MISSING_CODE = re.compile(
+    r"\b(?:ImportError|ModuleNotFoundError|NameError)\b|\bAttributeError: (?!'NoneType')"
+    r"|\bTypeError: .*\(\) (?:got an unexpected keyword|got some positional-only|got multiple values|missing \d+ required|takes )")
 MAX_ANNOTATIONS = 50
 
 
@@ -123,15 +126,16 @@ def functions(tree):
     return found
 
 
-def empty_new_functions(base, source, tree):
-    """Replace the body of every function the pull request adds. Returns how many there were."""
+def empty_functions(base, source, tree, changed):
+    """Empty the functions the pull request adds, and those it edits if `changed`. Returns how many."""
     count = 0
     for status, path in source:
         if status == "D":
             continue
         module = ast.parse(git("show", f"HEAD:{path}"))
         old = functions(ast.parse(git("show", f"{base}:{path}"))) if status != "A" else {}
-        new = [node for name, node in functions(module).items() if name not in old]
+        new = [node for name, node in functions(module).items() if name not in old
+               or changed and without_docstrings(node) != without_docstrings(old[name])]
         for node in new:
             node.body = ast.parse("def f():\n return __import__('_prove_it_stub').value()").body[0].body
         if new:
@@ -140,17 +144,17 @@ def empty_new_functions(base, source, tree):
     return count
 
 
-def test_new_code(base, source, tree, tests):
-    """Sort tests of new functions into {key: 'proven' | 'nothing'}. Undecided ones are left out."""
+def test_emptied(base, source, tree, tests, changed):
+    """Sort tests that can't run on the old code into {key: 'proven' | 'nothing'}. Undecided ones are left out."""
     git("checkout", "HEAD", "--", ".", cwd=tree)
-    if not empty_new_functions(base, source, tree):
+    if not empty_functions(base, source, tree, changed):
         return {}
     passed, called = {}, set()
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, "_prove_it_stub.py").write_text(STUB_MODULE, encoding="utf-8")
         for stub in ("none", "object"):
             log = Path(tmp, stub)
-            print(f"== With the new functions emptied, returning {stub}")
+            print(f"== With the new {'and changed ' if changed else ''}functions emptied, returning {stub}")
             results = run_tests(tree, tests, PROVE_IT_STUB=stub, PROVE_IT_CALLS=str(log), PYTHONPATH=tmp)
             passed[stub] = {key: results[key] == "pass" for key in tests if key in results}
             for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
@@ -243,7 +247,11 @@ def main():
             print("== Without the change")
             before = run_tests(tree, tests)
             unclear = [k for k in tests if after.get(k) == "pass" and before.get(k) not in ("pass", "fail")]
-            new_code = test_new_code(base, source, tree, unclear) if unclear else {}
+            new_code = {}
+            for changed in (False, True):
+                left = [k for k in unclear if k not in new_code]
+                if left:
+                    new_code |= test_emptied(base, source, tree, left, changed)
         finally:
             git("worktree", "remove", "--force", str(tree))
 
@@ -273,7 +281,7 @@ def main():
                       "Assert the behaviour that is different now, then check that the test fails on the old code."))
     for key in empty:
         notes.append(("error" if failed and (strict or tests[key][1]) else "warning", key,
-                      "This test still passes when the new functions it calls are emptied, so it doesn't test what they do. "
+                      "This test still passes when the functions it calls are emptied, so it doesn't test what they do. "
                       "Assert the exact result you expect, such as == 7 instead of is not None."))
     for level, (path, _, name), message in notes[:MAX_ANNOTATIONS]:
         print(f"::{level} file={path},line={tests[path, _, name][0]},title={name}::{message}")
@@ -286,7 +294,7 @@ def main():
     summary("failed" if failed else "passed", [
         f"{len(proven)} proven, {len(nothing) + len(empty)} prove nothing, {len(unclear)} unclear, {len(broken)} not passing", "",
         *listed("✅ Proves the change", proven), *listed("❌ Passes without the change", nothing),
-        *listed("❌ Passes with the new functions emptied", empty),
+        *listed("❌ Passes with the functions emptied", empty),
         *listed("❔ Uses new code, but couldn't be judged", unclear), *listed("⚠️ Doesn't pass on this pull request", broken),
         *listed("Skipped by pytest", skipped)])
     return int(failed)
