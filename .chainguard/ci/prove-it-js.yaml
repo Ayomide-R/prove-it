@@ -1,0 +1,26 @@
+# Fails a pull request whose new tests would have passed without its code change,
+# or that weakens a test to hide a failure. JavaScript and TypeScript projects
+# tested with Jest or Vitest. To make it required, remove `advisory: true`.
+version: 1
+environment:
+  packages: [bash, git, python-3.13, nodejs-22, npm]
+
+checks:
+  new-js-tests:
+    description: Runs new and edited tests against the old code. A test that still passes proves nothing.
+    shell: bash
+    script: |
+      set -eo pipefail
+      # Don't install anything when there is nothing to check
+      python3.13 .chainguard/prove-it/prove_it_js.py --needed || exit 0
+      # Change these lines if your project installs its dependencies another way
+      if [ -f pnpm-lock.yaml ]; then npx --yes pnpm install --frozen-lockfile
+      elif [ -f yarn.lock ]; then npx --yes yarn install
+      elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund
+      else npm install --no-audit --no-fund --no-package-lock
+      fi
+      python3.13 .chainguard/prove-it/prove_it_js.py
+    advisory: true
+    timeout: 15m
+    network:
+      egress: [registry.npmjs.org]
