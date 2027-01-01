@@ -12,10 +12,20 @@ checks:
       set -eo pipefail
       python3.13 -m venv /var/tmp/venv
       . /var/tmp/venv/bin/activate
-      pip install --quiet pytest
+      pip install --quiet --upgrade pip pytest
       # Change these lines if your project installs its dependencies another way
-      if [ -f requirements.txt ]; then pip install --quiet -r requirements.txt; fi
-      if [ -f pyproject.toml ] || [ -f setup.py ]; then pip install --quiet .; fi
+      for file in requirements.txt requirements-test.txt requirements-dev.txt; do
+        if [ -f "$file" ]; then pip install --quiet -r "$file"; fi
+      done
+      # Extras that a project doesn't have are only a warning
+      if [ -f pyproject.toml ] || [ -f setup.py ]; then pip install --quiet ".[test,tests]"; fi
+      if [ -f pyproject.toml ]; then
+        for group in test tests; do
+          if python -c "import sys, tomllib; sys.exit(sys.argv[1] not in tomllib.load(open('pyproject.toml', 'rb')).get('dependency-groups', {}))" "$group"; then
+            pip install --quiet --group "$group"
+          fi
+        done
+      fi
       python .chainguard/prove-it/prove_it.py
     advisory: true
     timeout: 15m

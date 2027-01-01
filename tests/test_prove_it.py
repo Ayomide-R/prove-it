@@ -52,9 +52,40 @@ def test_fake_test_fails_and_points_to_the_line(check):
     assert code == 1 and "::error file=tests/test_shop.py,line=2,title=test_discount::" in out
 
 
-def test_weakened_test_is_caught(check):
-    code, _ = check({"shop.py": BUGGY, "tests/test_shop.py": REAL}, {"shop.py": FIXED, "tests/test_shop.py": FAKE})
-    assert code == 1
+def test_edited_test_only_warns_unless_strict(check):
+    before, after = {"shop.py": BUGGY, "tests/test_shop.py": REAL}, {"shop.py": FIXED, "tests/test_shop.py": FAKE}
+    code, out = check(before, after)
+    assert code == 0 and "::warning" in out and "(edited)" in out
+
+
+def test_edited_test_fails_when_strict(check):
+    before, after = {"shop.py": BUGGY, "tests/test_shop.py": REAL}, {"shop.py": FIXED, "tests/test_shop.py": FAKE}
+    assert check(before, after, PROVE_IT_STRICT="1")[0] == 1
+
+
+def test_docstring_and_comment_changes_are_ignored(check):
+    documented = BUGGY.replace(":\n", ':\n    """Total."""  # note\n', 1)
+    code, out = check({"shop.py": BUGGY}, {"shop.py": documented, "tests/test_shop.py": FAKE})
+    assert code == 0 and "Skipped" in out
+
+
+def test_ignored_generated_file_is_available(check):
+    using = "from _version import V\n"
+    code, out = check({".gitignore": "_version.py\n", "_version.py": "V = 1\n", "shop.py": using + BUGGY},
+                      {"shop.py": using + FIXED, "tests/test_shop.py": REAL})
+    assert code == 0 and "1 proven" in out
+
+
+def test_says_when_pytest_skipped_everything(check):
+    marked = "import pytest\n" + REAL.replace("def test", "@pytest.mark.skip\ndef test")
+    code, out = check({"shop.py": BUGGY}, {"shop.py": FIXED, "tests/test_shop.py": marked})
+    assert code == 0 and "pytest skipped every changed test" in out
+
+
+def test_only_changed_tests_run(check):
+    old = "def test_slow():\n    raise SystemExit('should not run')\n"
+    code, out = check({"shop.py": BUGGY, "tests/test_shop.py": old}, {"shop.py": FIXED, "tests/test_shop.py": REAL + old})
+    assert code == 0 and "1 proven" in out and "should not run" not in out
 
 
 def test_extra_test_only_warns_unless_strict(check):

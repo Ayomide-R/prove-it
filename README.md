@@ -27,9 +27,9 @@ If your repo already has a single `.chainguard/ci.yaml` file, copy `.chainguard/
 
 ## What to change
 
-- **Dependencies:** the Check installs `requirements.txt` and your package if it finds them. If your project installs its dependencies another way, edit those lines in `prove-it.yaml`.
+- **Dependencies:** the Check installs your package, its `test` or `tests` extra or dependency group, and `requirements.txt`, `requirements-test.txt` and `requirements-dev.txt`, if it finds them. If your project installs its dependencies another way, edit those lines in `prove-it.yaml`.
 - **Blocking merges:** it starts as advisory. Remove `advisory: true` to make it count.
-- **Strict mode:** by default it fails only when none of the new tests prove the change, and warns about the others. Set `PROVE_IT_STRICT=1` to fail on any of them.
+- **Strict mode:** by default it fails only when none of the added tests prove the change. It warns about the others, and about edited tests, because cleanups often touch tests without changing what the code does. Set `PROVE_IT_STRICT=1` to fail on any of them.
 - **Leaving a test out:** put `prove-it: ok` in a comment inside the test.
 
 ## Results
