@@ -74,9 +74,57 @@ def test_ignored_test(check):
     assert code == 0 and "Skipped" in out
 
 
-def test_new_function_is_unclear(check):
-    code, out = check({"shop.py": "x = 1\n"}, {"shop.py": "x = 1\n" + FIXED, "tests/test_shop.py": REAL})
+EVEN = "def is_even(n):\n    return n % 2 == 0\n"
+
+
+def new_code(check, source, tests, **env):
+    return check({"README.md": "x"}, {"new.py": source, "tests/test_new.py": tests}, **env)
+
+
+def test_real_test_of_a_new_function(check):
+    code, out = new_code(check, FIXED, REAL.replace("shop", "new"))
+    assert code == 0 and "1 proven" in out
+
+
+@pytest.mark.parametrize("assertion", ["total(10, 3) is not None", "total(10, 3) or True", "total"])
+def test_fake_test_of_a_new_function(check, assertion):
+    code, out = new_code(check, FIXED, f"from new import total\ndef test_t():\n    total(1, 1)\n    assert {assertion}\n")
+    assert code == 1 and "::error file=tests/test_new.py,line=2" in out
+
+
+def test_tests_that_back_each_other_up(check):
+    code, out = new_code(check, EVEN, "from new import is_even\ndef test_yes():\n    assert is_even(2)\n"
+                                      "def test_no():\n    assert not is_even(3)\n")
+    assert code == 0 and "2 proven" in out
+
+
+def test_half_tested_function(check):
+    assert new_code(check, EVEN, "from new import is_even\ndef test_yes():\n    assert is_even(2)\n")[0] == 1
+
+
+def test_new_class_methods(check):
+    source = "class Cart:\n    def __init__(self):\n        self.items = [4, 5]\n    def total(self):\n        return sum(self.items)\n"
+    real = "from new import Cart\ndef test_total():\n    assert Cart().total() == 9\n"
+    assert "1 proven" in new_code(check, source, real)[1]
+
+
+def test_new_async_function(check):
+    source = "async def load():\n    return 5\n"
+    real = "import asyncio\nfrom new import load\ndef test_load():\n    assert asyncio.run(load()) == 5\n"
+    assert "1 proven" in new_code(check, source, real)[1]
+
+
+def test_function_needed_at_import_time_is_unclear(check):
+    source = "def make():\n    return {'a': 1}\nA = make()['a']\n"
+    code, out = new_code(check, source, "from new import A\ndef test_a():\n    assert A == 1\n")
     assert code == 0 and "1 unclear" in out
+
+
+def test_old_function_that_returned_none_is_proven(check):
+    suite = "from shop import name\ndef test_name():\n    assert name().upper() == 'A'\n"
+    code, out = check({"shop.py": "def name():\n    return None\n"},
+                      {"shop.py": "def name():\n    return 'a'\n", "tests/test_shop.py": suite})
+    assert code == 0 and "1 proven" in out
 
 
 def test_new_module_does_not_hide_a_fake_in_another_file(check):

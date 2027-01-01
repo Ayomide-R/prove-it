@@ -5,6 +5,10 @@ Runs the new and changed tests twice: on the pull request, then with the source
 files put back to how they were on the base branch. A test that passes both
 times would have passed without the change, so it proves nothing about it.
 
+Tests for functions the pull request adds can't run on the old code. For those,
+it empties the new functions instead: once so they return None, and once so they
+return a meaningless object. Tests that can't tell the difference prove nothing.
+
 Usage: prove_it.py [BASE]      BASE defaults to $CHAINGUARD_BASE_REVISION
 Set PROVE_IT_STRICT=1 to fail when any new test proves nothing.
 Put "prove-it: ok" in a comment inside a test to leave that test out.
@@ -18,7 +22,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-MISSING_CODE = re.compile(r"\b(ImportError|ModuleNotFoundError|AttributeError|NameError)\b")
+MISSING_CODE = re.compile(r"\b(?:ImportError|ModuleNotFoundError|NameError)\b|\bAttributeError: (?!'NoneType')")
 MAX_ANNOTATIONS = 50
 
 
@@ -62,13 +66,79 @@ def changed_tests(base, status, path):
             if not ignored and (key not in old or old[key][1] != body)}
 
 
-def run_tests(tree, files):
+STUB_MODULE = """import os
+def value():
+    with open(os.environ["PROVE_IT_CALLS"], "a", encoding="utf-8") as log:
+        log.write(os.environ.get("PYTEST_CURRENT_TEST", "") + "\\n")
+    return None if os.environ["PROVE_IT_STUB"] == "none" else object()
+"""
+
+
+def functions(tree):
+    """{dotted name: node} for functions and methods, without dunders such as __init__."""
+    found = {}
+
+    def walk(node, owner):
+        for child in node.body:
+            if isinstance(child, ast.ClassDef):
+                walk(child, owner + child.name + ".")
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and not child.name.startswith("__"):
+                found[owner + child.name] = child
+
+    walk(tree, "")
+    return found
+
+
+def empty_new_functions(base, source, tree):
+    """Replace the body of every function the pull request adds. Returns how many there were."""
+    count = 0
+    for status, path in source:
+        if status == "D":
+            continue
+        module = ast.parse(git("show", f"HEAD:{path}"))
+        old = functions(ast.parse(git("show", f"{base}:{path}"))) if status != "A" else {}
+        new = [node for name, node in functions(module).items() if name not in old]
+        for node in new:
+            node.body = ast.parse("def f():\n return __import__('_prove_it_stub').value()").body[0].body
+        if new:
+            (tree / path).write_text(ast.unparse(module), encoding="utf-8")
+        count += len(new)
+    return count
+
+
+def test_new_code(base, source, tree, tests):
+    """Sort tests of new functions into {key: 'proven' | 'nothing'}. Undecided ones are left out."""
+    git("checkout", "HEAD", "--", ".", cwd=tree)
+    if not empty_new_functions(base, source, tree):
+        return {}
+    files = sorted({key[0] for key in tests})
+    passed, called = {}, set()
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "_prove_it_stub.py").write_text(STUB_MODULE, encoding="utf-8")
+        for stub in ("none", "object"):
+            log = Path(tmp, stub)
+            print(f"== With the new functions emptied, returning {stub}")
+            results = run_tests(tree, files, PROVE_IT_STUB=stub, PROVE_IT_CALLS=str(log), PYTHONPATH=tmp)
+            passed[stub] = {key: results[key] == "pass" for key in tests if key in results}
+            for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
+                parts = line.rsplit(" (", 1)[0].split("[")[0].split("::")
+                called.add((parts[0], ".".join(parts[1:-1]), parts[-1]))
+    # Only judge tests that ran both times and really called a new function
+    judged = [k for k in tests if k in called and all(k in p for p in passed.values())]
+    # One empty function that satisfies every test means the tests together prove nothing.
+    # Otherwise they back each other up, like is_even(2) and not is_even(3).
+    fooled = any(all(p[k] for k in judged) for p in passed.values())
+    return {k: "nothing" if all(p[k] for p in passed.values()) or fooled else "proven" for k in judged}
+
+
+def run_tests(tree, files, **extra):
     """Run pytest and return {(file, class path, name): 'pass' | 'fail' | 'missing-code' | 'skip'}."""
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp, "report.xml")
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+        paths = [str(tree), str(Path(tree, "src")), extra.pop("PYTHONPATH", ""), os.environ.get("PYTHONPATH", "")]
+        env = {**os.environ, **extra, "PYTHONDONTWRITEBYTECODE": "1",
                # Import this tree's code, not a copy installed from the pull request
-               "PYTHONPATH": os.pathsep.join([str(tree), str(Path(tree, "src")), os.environ.get("PYTHONPATH", "")])}
+               "PYTHONPATH": os.pathsep.join(p for p in paths if p)}
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                             "--continue-on-collection-errors", "-o", "junit_family=xunit1",
                             f"--junitxml={report}", *files],
@@ -136,10 +206,12 @@ def main():
                     git("checkout", base, "--", path, cwd=tree)
             print("== Without the change")
             before = run_tests(tree, files)
+            unclear = [k for k in tests if after.get(k) == "pass" and before.get(k) not in ("pass", "fail")]
+            new_code = test_new_code(base, source, tree, unclear) if unclear else {}
         finally:
             git("worktree", "remove", "--force", str(tree))
 
-    proven, nothing, unclear, broken = [], [], [], []
+    proven, nothing, empty, unclear, broken = [], [], [], [], []
     for key in sorted(tests, key=lambda k: (k[0], tests[k])):
         if after.get(key) == "skip":
             continue
@@ -150,10 +222,10 @@ def main():
         elif before.get(key) == "fail":
             proven.append(key)
         else:
-            unclear.append(key)
+            {"proven": proven, "nothing": empty}.get(new_code.get(key), unclear).append(key)
 
     strict = os.environ.get("PROVE_IT_STRICT") == "1"
-    failed = bool(broken or (nothing and (strict or not (proven or unclear))))
+    failed = bool(broken or ((nothing or empty) and (strict or not (proven or unclear))))
     notes = []
     for key in broken:
         notes.append(("error", key, "This test doesn't pass on the pull request, so it can't prove the change works."))
@@ -161,15 +233,20 @@ def main():
         notes.append(("error" if failed else "warning", key,
                       "This test still passes when the code change is removed, so it doesn't test the change. "
                       "Assert the behaviour that is different now, then check that the test fails on the old code."))
+    for key in empty:
+        notes.append(("error" if failed else "warning", key,
+                      "This test still passes when the new functions it calls are emptied, so it doesn't test what they do. "
+                      "Assert the exact result you expect, such as == 7 instead of is not None."))
     for level, (path, _, name), message in notes[:MAX_ANNOTATIONS]:
         print(f"::{level} file={path},line={tests[path, _, name]},title={name}::{message}")
 
     def listed(label, keys):
         return [f"- {label}: `{k[0]}:{tests[k]}` {k[2]}" for k in keys]
     summary("failed" if failed else "passed", [
-        f"{len(proven)} proven, {len(nothing)} prove nothing, {len(unclear)} unclear, {len(broken)} not passing", "",
-        *listed("✅ Fails without the change", proven), *listed("❌ Passes without the change", nothing),
-        *listed("❔ Uses code that didn't exist before", unclear), *listed("⚠️ Doesn't pass on this pull request", broken)])
+        f"{len(proven)} proven, {len(nothing) + len(empty)} prove nothing, {len(unclear)} unclear, {len(broken)} not passing", "",
+        *listed("✅ Proves the change", proven), *listed("❌ Passes without the change", nothing),
+        *listed("❌ Passes with the new functions emptied", empty),
+        *listed("❔ Uses new code, but couldn't be judged", unclear), *listed("⚠️ Doesn't pass on this pull request", broken)])
     return int(failed)
 
 

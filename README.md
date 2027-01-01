@@ -4,6 +4,8 @@ A [Chainguard Check](https://www.chainguard.dev/docs/chainguard/checks) that cat
 
 Coding agents often fix a bug and add a test that would have passed without the fix. The pull request looks tested, but it isn't. Prove It runs the new and changed tests twice: once on the pull request, and once with the old code put back. A test that passes both times doesn't test the change.
 
+Tests for brand-new functions can't run on the old code, so Prove It empties those functions instead. If the tests still pass when the functions do nothing useful, they prove nothing.
+
 ```python
 def test_discount():
     assert total(10, 3) is not None   # passes with or without the fix
@@ -34,9 +36,9 @@ If your repo already has a single `.chainguard/ci.yaml` file, copy `.chainguard/
 
 | Result | Meaning |
 |---|---|
-| Proven | The test fails without the change |
-| Proves nothing | The test passes without the change |
-| Unclear | The test uses code that didn't exist before, so failing on the old code says little |
+| Proven | The test fails without the change, or with the new functions emptied |
+| Proves nothing | The test passes either way |
+| Unclear | The test uses new code that Prove It can't empty, such as a constant |
 | Not passing | The test doesn't pass on the pull request |
 
 It skips pull requests that don't change both Python code and tests.
