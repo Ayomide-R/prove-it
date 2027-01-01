@@ -96,13 +96,18 @@ CASES = ("describe('shop', () => {\n  test.each([\n    [0, 10],\n    [3, 7],\n  
 
 def test_removing_cases_only_warns(check):
     code, out = check((FIXED, CASES), (BUGGY, CASES.replace("    [3, 7],\n", "")))
-    assert code == 0 and "Cases removed" in out
+    assert code == 0 and "Adjusted" in out
 
 
 def test_removing_cases_on_one_line_only_warns(check):
     cases = "test.each([[0, 10], [3, 7]])('off %i', (off, want) => { expect(total(10, off)).toBe(want) })\n"
     code, out = check((FIXED, cases), (BUGGY, cases.replace(", [3, 7]", "")))
-    assert code == 0 and "Cases removed" in out
+    assert code == 0 and "Adjusted" in out
+
+
+def test_changed_input_only_warns(check):
+    code, out = check((FIXED, REAL), (BUGGY, REAL.replace("total(10, 3)", "total(7, 0)")))
+    assert code == 0 and "Adjusted" in out
 
 
 def test_loosening_a_test_with_cases_fails(check):

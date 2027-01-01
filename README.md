@@ -15,21 +15,26 @@ def test_discount():
 ::error file=tests/test_shop.py,line=2,title=test_discount::This test still passes when the code change is removed
 ```
 
-It also catches tests that were weakened. If the original version of an edited test fails on the pull request, but the edited version can't fail, the pull request broke something and the test was changed to hide it. Removing cases from a parametrized test only gets a warning, because that is often deliberate.
+It also catches tests that were weakened. If the original version of an edited test fails on the pull request, but the edited version can't fail, the pull request broke something and the test was changed to hide it. If the edited test is as strict as before, for example with a different input or fewer cases, you only get a warning, because that is often deliberate.
 
 ## Add it to your project
 
-It works with Python projects tested with pytest. Copy the `.chainguard` folder into your repo:
+It works with:
+
+- **Python** tested with pytest (`prove-it.yaml`)
+- **JavaScript and TypeScript** tested with Jest or Vitest (`prove-it-js.yaml`)
+
+Copy the `.chainguard` folder into your repo:
 
 ```bash
 cp -r .chainguard /path/to/your/repo/
 ```
 
-If your repo already has a single `.chainguard/ci.yaml` file, copy `.chainguard/prove-it/` as it is and put `ci/prove-it.yaml` at `.chainguard/prove-it.yaml`.
+If your repo already has a single `.chainguard/ci.yaml` file, copy `.chainguard/prove-it/` as it is and put the files from `ci/` straight into `.chainguard/`. You can delete the file for a language you don't use. Each one skips pull requests that don't change both code and tests in its language.
 
 ## What to change
 
-- **Dependencies:** the Check installs your package, its `test` or `tests` extra or dependency group, and `requirements.txt`, `requirements-test.txt` and `requirements-dev.txt`, if it finds them. If your project installs its dependencies another way, edit those lines in `prove-it.yaml`.
+- **Dependencies:** the Check installs your package, its `test` or `tests` extra or dependency group, and `requirements.txt`, `requirements-test.txt` and `requirements-dev.txt`, if it finds them. For JavaScript it uses npm, pnpm or Yarn, depending on your lockfile. If your project installs its dependencies another way, edit those lines in the YAML file.
 - **Blocking merges:** it starts as advisory. Remove `advisory: true` to make it count.
 - **Strict mode:** by default it fails when a test was weakened, or when none of the added tests prove the change. It warns about the others, and about edited tests, because cleanups often touch tests without changing what the code does. Set `PROVE_IT_STRICT=1` to fail on any of them.
 - **Leaving a test out:** put `prove-it: ok` in a comment inside the test.
@@ -44,16 +49,21 @@ If your repo already has a single `.chainguard/ci.yaml` file, copy `.chainguard/
 | Weakened | The original test fails on the pull request, and the edited one passes either way or is skipped |
 | Not passing | The test doesn't pass on the pull request |
 
-It skips pull requests that don't change both Python code and tests.
+## What it can't do yet
+
+- In JavaScript, tests for brand-new functions are reported as unclear.
+- In JavaScript monorepos, packages that import each other through `node_modules` may run with the new code both times.
+- Tests added along with a refactor pass on the old code, so they look like they prove nothing. Put `prove-it: ok` in those tests.
 
 ## Network access
 
-Only `pypi.org` and `files.pythonhosted.org`, to install pytest and your dependencies.
+Only what it needs to install your dependencies: `pypi.org` and `files.pythonhosted.org` for Python, and `registry.npmjs.org` for JavaScript.
 
 ## Run the tests
 
 ```bash
 pip install pytest
+(cd tests/js && npm ci)   # only for the JavaScript tests
 pytest
 ```
 

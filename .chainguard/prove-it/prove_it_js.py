@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 sys.dont_write_bytecode = True
-from prove_it import git, report, summary, use_old_source  # noqa: E402
+from prove_it import as_strict, git, report, summary, use_old_source  # noqa: E402
 
 CODE = re.compile(r"\.([cm]?[jt]sx?|vue|svelte)$")
 TEST = re.compile(r"(\.(test|spec)\.[cm]?[jt]sx?|(^|/)__tests__/.*\.[cm]?[jt]sx?)$")
@@ -28,6 +28,14 @@ MISSING_CODE = re.compile(r"is not a (function|constructor)|is not defined|Canno
 
 # The title in test.each(cases)('title', ...) and test.each`table`('title', ...)
 EACH_TITLE = re.compile(r"""[)`]\s*\(\s*(['"`])((?:\\.|(?!\1).)*)\1""", re.S)
+EXACT = re.compile(r"\.(toBe|toEqual|toStrictEqual|toBeNull|toBeUndefined|toMatch\w*|toContain\w*|toHave\w+|toThrow\w*(?=\([^)])"
+                   r"|toBeCloseTo|toReturnWith)\(")
+
+
+def strictness(text):
+    """(exact checks, all checks) in a test, like the Python version."""
+    exact = [m for m in EXACT.finditer(text) if not text[:m.start()].endswith(".not")]
+    return len(exact), len(re.findall(r"\bexpect(?:\.soft)?\(|\bassert\b", text))
 
 
 def without_comments(text):
@@ -195,7 +203,7 @@ def main():
                     original = originals.get(key)
                     if text is None or (original and (original[2], original[3]) == (text, cases)) or (not original and text in removed):
                         continue
-                    tests[file, *key] = (line, original is None, bool(original) and cases < original[3] and body == original[4])
+                    tests[file, *key] = (line, original is None, bool(original) and as_strict(strictness(body), strictness(original[4])))
             after = outcomes(new)
             harmless = [k for k in tests if not tests[k][1] and outcomes(old).get(k) == "pass"
                         and (after[k] == "skip" or after[k] == before.get(k) == "pass")]

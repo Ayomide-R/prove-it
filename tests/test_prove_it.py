@@ -88,7 +88,19 @@ def test_removing_cases_only_warns(check):
              "def test_total(off, want):\n    assert total(10, off) == want\n")
     code, out = check({"shop.py": FIXED, "tests/test_shop.py": suite},
                       {"shop.py": BUGGY, "tests/test_shop.py": suite.replace(", (3, 7)", "")})
-    assert code == 0 and "::warning file=tests/test_shop.py" in out and "Cases removed" in out
+    assert code == 0 and "::warning file=tests/test_shop.py" in out and "Adjusted" in out
+
+
+def test_changed_input_only_warns(check):
+    code, out = check({"shop.py": FIXED, "tests/test_shop.py": REAL},
+                      {"shop.py": BUGGY, "tests/test_shop.py": REAL.replace("total(10, 3) == 7", "total(7, 0) == 7")})
+    assert code == 0 and "Adjusted" in out
+
+
+@pytest.mark.parametrize("loose", ["total(10, 3) > 0", "total(10, 3) == 7 or True", "total(10, 3)"])
+def test_vaguer_assertions_are_weakening(check, loose):
+    edited = REAL.replace("total(10, 3) == 7", loose)
+    assert check({"shop.py": FIXED, "tests/test_shop.py": REAL}, {"shop.py": BUGGY, "tests/test_shop.py": edited})[0] == 1
 
 
 def test_intended_behaviour_change_is_not_weakened(check):
@@ -126,7 +138,7 @@ def test_ignored_generated_file_is_available(check):
 def test_says_when_pytest_skipped_everything(check):
     marked = "import pytest\n" + REAL.replace("def test", "@pytest.mark.skip\ndef test")
     code, out = check({"shop.py": BUGGY}, {"shop.py": FIXED, "tests/test_shop.py": marked})
-    assert code == 0 and "pytest skipped every changed test" in out
+    assert code == 0 and "skipped every changed test" in out
 
 
 def test_only_changed_tests_run(check):

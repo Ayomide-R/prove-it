@@ -74,8 +74,33 @@ def copy_generated_files(tree):
             shutil.copy2(path, tree / path)
 
 
+def strictness(test):
+    """(exact checks, all checks) in a test. A weakened test has fewer of one or the other."""
+    exact = total = 0
+    for node in ast.walk(test):
+        if isinstance(node, ast.Assert):
+            total += 1
+            parts = node.test.values if isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And) else [node.test]
+            exact += sum(isinstance(p, ast.Compare) and isinstance(p.ops[0], (ast.Eq, ast.Is, ast.In)) for p in parts)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            name = node.func.attr
+            if name in ("raises", "warns", "assertRaises", "assertRaisesRegex", "assertWarns", "assertWarnsRegex"):
+                total += 1
+                broad = node.args and isinstance(node.args[0], ast.Name) and node.args[0].id in ("Exception", "BaseException", "Warning")
+                exact += (not broad) + any(k.arg == "match" for k in node.keywords)
+            elif name.startswith("assert"):  # unittest and mock
+                total += 1
+                exact += name in ("assertEqual", "assertIs", "assertIsNone", "assertTrue", "assertFalse", "assertIn", "assertListEqual",
+                                  "assertDictEqual", "assertSequenceEqual", "assertCountEqual") or name.endswith("_with")
+    return exact, total
+
+
+def as_strict(new, old):
+    return new[0] >= old[0] and new[1] >= old[1]
+
+
 def test_functions(source):
-    """{(class path, name): (line, fingerprint, ignored, body)} for every test in a file."""
+    """{(class path, name): (line, fingerprint, ignored, body, strictness)} for every test in a file."""
     found, lines = {}, source.splitlines()
 
     def walk(node, owner):
@@ -85,20 +110,20 @@ def test_functions(source):
             elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test"):
                 body = "\n".join(lines[child.lineno - 1:child.end_lineno])
                 found[(".".join(owner), child.name)] = (child.lineno, without_docstrings(child), "prove-it: ok" in body,
-                                                    [ast.dump(node) for node in child.body])
+                                                    [ast.dump(node) for node in child.body], strictness(child))
 
     walk(ast.parse(source), ())
     return found
 
 
 def changed_tests(base, status, path):
-    """{(file, class path, name): (line, whether the test is new, whether only its decorators changed)}"""
+    """{(file, class path, name): (line, whether the test is new, whether an edit left it as strict as it was)}"""
     new = test_functions(git("show", f"HEAD:{path}"))
     old = test_functions(git("show", f"{base}:{path}")) if status != "A" else {}
     # A test that was only renamed hasn't changed
     removed = [old[key][3] for key in old if key not in new]
-    return {(path, *key): (line, key not in old, key in old and old[key][3] == body)
-            for key, (line, fingerprint, ignored, body) in new.items()
+    return {(path, *key): (line, key not in old, key in old and as_strict(strict, old[key][4]))
+            for key, (line, fingerprint, ignored, body, strict) in new.items()
             if not ignored and (key not in old and body not in removed or key in old and old[key][1] != fingerprint)}
 
 
@@ -248,12 +273,13 @@ def summary(title, lines=()):
 
 def report(tests, after, before, new_code, weakened):
     """Print the result and return the exit code. Shared with the JavaScript version."""
-    # Removing cases from a parametrized test is often deliberate, so that only gets a warning
-    fewer_cases = [k for k in weakened if tests[k][2] and after.get(k) == "pass"]
-    weakened = [k for k in weakened if k not in fewer_cases]
+    # Changing the input or removing cases is often deliberate, so that only gets a warning.
+    # Fewer or vaguer assertions, or skipping the test, is what hiding a failure looks like.
+    adjusted = [k for k in weakened if tests[k][2] and after.get(k) == "pass"]
+    weakened = [k for k in weakened if k not in adjusted]
     proven, nothing, empty, unclear, broken, skipped = [], [], [], [], [], []
     for key in sorted(tests, key=lambda k: (k[0], tests[k][0])):
-        if key in weakened or key in fewer_cases:
+        if key in weakened or key in adjusted:
             continue
         if after.get(key) == "skip":
             skipped.append(key)
@@ -272,9 +298,9 @@ def report(tests, after, before, new_code, weakened):
     notes = [("error", key, "The original version of this test fails on this pull request, and the edited version can't fail. "
               "It looks weakened to hide a failure. Restore the original and fix the code. "
               "If the new behaviour is intended, assert it exactly.") for key in weakened]
-    for key in fewer_cases:
-        notes.append(("warning", key, "This pull request removes cases from this test that would fail on the new code. "
-                      "Check that the behaviour they covered was meant to change."))
+    for key in adjusted:
+        notes.append(("warning", key, "The original version of this test fails on this pull request, and the edited one would pass "
+                      "without the change. It's as strict as before, so this may be deliberate. Check that the behaviour was meant to change."))
     for key in broken:
         notes.append(("error", key, "This test doesn't pass on the pull request, so it can't prove the change works."
                       if key in after else "This test couldn't be loaded. Check that the project's dependencies are installed."))
@@ -292,16 +318,16 @@ def report(tests, after, before, new_code, weakened):
     def listed(label, keys):
         return [f"- {label}: `{k[0]}:{tests[k][0]}` {k[2]}{'' if tests[k][1] else ' (edited)'}" for k in keys]
     if len(skipped) == len(tests):
-        summary("Skipped, pytest skipped every changed test", listed("Skipped", skipped))
+        summary("Skipped, the test runner skipped every changed test", listed("Skipped", skipped))
         return 0
     summary("failed" if failed else "passed", [
         f"{len(proven)} proven, {len(nothing) + len(empty)} prove nothing, {len(unclear)} unclear, {len(broken)} not passing, {len(weakened)} weakened", "",
         *listed("🚨 Weakened, the original fails on this pull request", weakened),
-        *listed("⚠️ Cases removed that fail on this pull request", fewer_cases),
+        *listed("⚠️ Adjusted, the original fails on this pull request", adjusted),
         *listed("✅ Proves the change", proven), *listed("❌ Passes without the change", nothing),
         *listed("❌ Passes with the functions emptied", empty),
         *listed("❔ Uses new code, but couldn't be judged", unclear), *listed("⚠️ Doesn't pass on this pull request", broken),
-        *listed("Skipped by pytest", skipped)])
+        *listed("Skipped by the test runner", skipped)])
     return int(failed)
 
 
