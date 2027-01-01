@@ -1,0 +1,9 @@
+{
+  "name": "prove-it-js-tests",
+  "private": true,
+  "description": "Test runners used by tests/test_prove_it_js.py",
+  "devDependencies": {
+    "jest": "^30.0.0",
+    "vitest": "^3.2.0"
+  }
+}

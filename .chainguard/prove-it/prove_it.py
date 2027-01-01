@@ -246,49 +246,8 @@ def summary(title, lines=()):
     print("::sandbox-summary::", f"### Prove It: {title}", *lines, "::end-sandbox-summary::", sep="\n")
 
 
-def main():
-    sys.stdout.reconfigure(encoding="utf-8")
-    base = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("CHAINGUARD_BASE_REVISION")
-    if not base:
-        summary("Skipped, no base commit to compare with")
-        return 0
-
-    fields = git("diff", "--name-status", "--no-renames", "-z", base, "HEAD").split("\0")
-    changes = [(s, p) for s, p in zip(fields[::2], fields[1::2]) if p.endswith(".py")]
-    tests = {}
-    for status, path in changes:
-        if status != "D" and is_test_file(path):
-            tests.update(changed_tests(base, status, path))
-    source = [(s, p) for s, p in changes
-              if not is_test_file(p) and not is_test_support(p) and not p.startswith(".chainguard/")
-              and not (s == "M" and same_code(base, p))]
-    if not tests or not source:
-        summary("Skipped, this pull request doesn't change both Python code and tests")
-        return 0
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tree = Path(tmp, "tree")
-        git("worktree", "add", "--detach", str(tree), "HEAD")
-        try:
-            copy_generated_files(tree)
-            print("== With the change")
-            after = run_tests(tree, tests)
-            use_old_source(base, source, tree)
-            print("== Without the change")
-            before = run_tests(tree, tests)
-            unclear = [k for k in tests if after.get(k) == "pass" and before.get(k) not in ("pass", "fail")]
-            new_code = {}
-            for changed in (False, True):
-                left = [k for k in unclear if k not in new_code]
-                if left:
-                    new_code |= test_emptied(base, source, tree, left, changed)
-            # Edited tests that can't fail because of this change
-            harmless = [k for k in tests if not tests[k][1]
-                        and (after.get(k) == "skip" or after.get(k) == before.get(k) == "pass")]
-            weakened = weakened_tests(base, source, tree, harmless) if harmless else []
-        finally:
-            git("worktree", "remove", "--force", str(tree))
-
+def report(tests, after, before, new_code, weakened):
+    """Print the result and return the exit code. Shared with the JavaScript version."""
     # Removing cases from a parametrized test is often deliberate, so that only gets a warning
     fewer_cases = [k for k in weakened if tests[k][2] and after.get(k) == "pass"]
     weakened = [k for k in weakened if k not in fewer_cases]
@@ -344,6 +303,52 @@ def main():
         *listed("❔ Uses new code, but couldn't be judged", unclear), *listed("⚠️ Doesn't pass on this pull request", broken),
         *listed("Skipped by pytest", skipped)])
     return int(failed)
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    base = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("CHAINGUARD_BASE_REVISION")
+    if not base:
+        summary("Skipped, no base commit to compare with")
+        return 0
+
+    fields = git("diff", "--name-status", "--no-renames", "-z", base, "HEAD").split("\0")
+    changes = [(s, p) for s, p in zip(fields[::2], fields[1::2]) if p.endswith(".py")]
+    tests = {}
+    for status, path in changes:
+        if status != "D" and is_test_file(path):
+            tests.update(changed_tests(base, status, path))
+    source = [(s, p) for s, p in changes
+              if not is_test_file(p) and not is_test_support(p) and not p.startswith(".chainguard/")
+              and not (s == "M" and same_code(base, p))]
+    if not tests or not source:
+        summary("Skipped, this pull request doesn't change both Python code and tests")
+        return 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = Path(tmp, "tree")
+        git("worktree", "add", "--detach", str(tree), "HEAD")
+        try:
+            copy_generated_files(tree)
+            print("== With the change")
+            after = run_tests(tree, tests)
+            use_old_source(base, source, tree)
+            print("== Without the change")
+            before = run_tests(tree, tests)
+            unclear = [k for k in tests if after.get(k) == "pass" and before.get(k) not in ("pass", "fail")]
+            new_code = {}
+            for changed in (False, True):
+                left = [k for k in unclear if k not in new_code]
+                if left:
+                    new_code |= test_emptied(base, source, tree, left, changed)
+            # Edited tests that can't fail because of this change
+            harmless = [k for k in tests if not tests[k][1]
+                        and (after.get(k) == "skip" or after.get(k) == before.get(k) == "pass")]
+            weakened = weakened_tests(base, source, tree, harmless) if harmless else []
+        finally:
+            git("worktree", "remove", "--force", str(tree))
+
+    return report(tests, after, before, new_code, weakened)
 
 
 if __name__ == "__main__":
