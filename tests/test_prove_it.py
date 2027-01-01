@@ -36,7 +36,8 @@ def check(tmp_path):
         base = commit(before)
         commit(after)
         r = subprocess.run([sys.executable, str(SCRIPT)], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8",
-                           env={**os.environ, "CHAINGUARD_BASE_REVISION": base, **env})
+                           env={**os.environ, "CHAINGUARD_BASE_REVISION": base,
+                                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", **env})
         assert git("status", "--porcelain") == "" and git("worktree", "list").count("\n") == 0
         return r.returncode, r.stdout + r.stderr
     return run
@@ -61,6 +62,33 @@ def test_edited_test_only_warns_unless_strict(check):
 def test_edited_test_fails_when_strict(check):
     before, after = {"shop.py": BUGGY, "tests/test_shop.py": REAL}, {"shop.py": FIXED, "tests/test_shop.py": FAKE}
     assert check(before, after, PROVE_IT_STRICT="1")[0] == 1
+
+
+@pytest.mark.parametrize("edited", [FAKE, "import pytest\n" + REAL.replace("def test", "@pytest.mark.skip\ndef test")])
+def test_weakened_test_fails(check, edited):
+    # The pull request breaks working code, then edits the test so that nobody notices
+    code, out = check({"shop.py": FIXED, "tests/test_shop.py": REAL}, {"shop.py": BUGGY, "tests/test_shop.py": edited})
+    assert code == 1 and "1 weakened" in out and "::error file=tests/test_shop.py" in out
+
+
+def test_weakened_test_fails_even_next_to_a_good_one(check):
+    good = "def test_same():\n    from shop import double\n    assert double(2) == 4\n"
+    code, out = check({"shop.py": FIXED, "tests/test_shop.py": REAL},
+                      {"shop.py": BUGGY + "def double(n):\n    return n * 2\n", "tests/test_shop.py": FAKE + good})
+    assert code == 1 and "1 proven" in out and "1 weakened" in out
+
+
+def test_intended_behaviour_change_is_not_weakened(check):
+    after = REAL.replace("== 7", "== 10")
+    code, out = check({"shop.py": FIXED, "tests/test_shop.py": REAL}, {"shop.py": BUGGY, "tests/test_shop.py": after})
+    assert code == 0 and "1 proven" in out and "0 weakened" in out
+
+
+def test_tidied_test_is_not_weakened(check):
+    after = REAL.replace("total(10, 3) == 7", "7 == total(10, 3)")
+    code, out = check({"shop.py": FIXED, "tests/test_shop.py": REAL},
+                      {"shop.py": FIXED.replace("price - off", "-off + price"), "tests/test_shop.py": after})
+    assert code == 0 and "0 weakened" in out
 
 
 def test_docstring_and_comment_changes_are_ignored(check):

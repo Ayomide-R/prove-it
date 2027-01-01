@@ -10,7 +10,10 @@ can't run on the old code. For those, it empties the functions instead: once so 
 return a meaningless object. Tests that can't tell the difference prove nothing.
 
 Usage: prove_it.py [BASE]      BASE defaults to $CHAINGUARD_BASE_REVISION
-It fails when no added test proves the change. Edited tests only get a warning,
+It also runs the original version of edited tests. If the original fails on the
+pull request but the edited one can't fail, the test was weakened to hide that.
+
+It fails when a test was weakened, or when no added test proves the change. Edited tests only get a warning,
 because cleanups often touch tests without changing what the code does.
 Set PROVE_IT_STRICT=1 to fail when any added or edited test proves nothing.
 Put "prove-it: ok" in a comment inside a test to leave that test out.
@@ -144,9 +147,36 @@ def empty_functions(base, source, tree, changed):
     return count
 
 
+def use_old_source(base, source, tree):
+    for status, path in source:
+        if status == "A":
+            (tree / path).unlink()
+        else:
+            git("checkout", base, "--", path, cwd=tree)
+
+
+def weakened_tests(base, source, tree, tests):
+    """Edited tests whose original version passes on the old code and fails on the pull request."""
+    def run_originals(keys):
+        for path in {key[0] for key in keys}:
+            git("checkout", base, "--", path, cwd=tree)
+        return run_tests(tree, keys)
+
+    git("reset", "--hard", "HEAD", cwd=tree)
+    print("== Original tests, with the change")
+    results = run_originals(tests)
+    failing = [k for k in tests if results.get(k) == "fail"]
+    if not failing:
+        return []
+    use_old_source(base, source, tree)
+    print("== Original tests, without the change")
+    results = run_originals(failing)
+    return [k for k in failing if results.get(k) == "pass"]
+
+
 def test_emptied(base, source, tree, tests, changed):
     """Sort tests that can't run on the old code into {key: 'proven' | 'nothing'}. Undecided ones are left out."""
-    git("checkout", "HEAD", "--", ".", cwd=tree)
+    git("reset", "--hard", "HEAD", cwd=tree)
     if not empty_functions(base, source, tree, changed):
         return {}
     passed, called = {}, set()
@@ -239,11 +269,7 @@ def main():
             copy_generated_files(tree)
             print("== With the change")
             after = run_tests(tree, tests)
-            for status, path in source:
-                if status == "A":
-                    (tree / path).unlink()
-                else:
-                    git("checkout", base, "--", path, cwd=tree)
+            use_old_source(base, source, tree)
             print("== Without the change")
             before = run_tests(tree, tests)
             unclear = [k for k in tests if after.get(k) == "pass" and before.get(k) not in ("pass", "fail")]
@@ -252,11 +278,17 @@ def main():
                 left = [k for k in unclear if k not in new_code]
                 if left:
                     new_code |= test_emptied(base, source, tree, left, changed)
+            # Edited tests that can't fail because of this change
+            harmless = [k for k in tests if not tests[k][1]
+                        and (after.get(k) == "skip" or after.get(k) == before.get(k) == "pass")]
+            weakened = weakened_tests(base, source, tree, harmless) if harmless else []
         finally:
             git("worktree", "remove", "--force", str(tree))
 
     proven, nothing, empty, unclear, broken, skipped = [], [], [], [], [], []
     for key in sorted(tests, key=lambda k: (k[0], tests[k][0])):
+        if key in weakened:
+            continue
         if after.get(key) == "skip":
             skipped.append(key)
         elif after.get(key) != "pass":
@@ -269,9 +301,11 @@ def main():
             {"proven": proven, "nothing": empty}.get(new_code.get(key), unclear).append(key)
 
     strict = os.environ.get("PROVE_IT_STRICT") == "1"
-    failed = bool(broken or (strict and (nothing or empty))
+    failed = bool(weakened or broken or (strict and (nothing or empty))
                   or (any(tests[k][1] for k in nothing + empty) and not (proven or unclear)))
-    notes = []
+    notes = [("error", key, "The original version of this test fails on this pull request, and the edited version can't fail. "
+              "It looks weakened to hide a failure. Restore the original and fix the code. "
+              "If the new behaviour is intended, assert it exactly.") for key in weakened]
     for key in broken:
         notes.append(("error", key, "This test doesn't pass on the pull request, so it can't prove the change works."
                       if key in after else "This test couldn't be loaded. Check that the project's dependencies are installed."))
@@ -292,7 +326,8 @@ def main():
         summary("Skipped, pytest skipped every changed test", listed("Skipped", skipped))
         return 0
     summary("failed" if failed else "passed", [
-        f"{len(proven)} proven, {len(nothing) + len(empty)} prove nothing, {len(unclear)} unclear, {len(broken)} not passing", "",
+        f"{len(proven)} proven, {len(nothing) + len(empty)} prove nothing, {len(unclear)} unclear, {len(broken)} not passing, {len(weakened)} weakened", "",
+        *listed("🚨 Weakened, the original fails on this pull request", weakened),
         *listed("✅ Proves the change", proven), *listed("❌ Passes without the change", nothing),
         *listed("❌ Passes with the functions emptied", empty),
         *listed("❔ Uses new code, but couldn't be judged", unclear), *listed("⚠️ Doesn't pass on this pull request", broken),
