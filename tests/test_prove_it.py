@@ -133,6 +133,20 @@ def test_half_tested_function(check):
     assert new_code(check, EVEN, "from new import is_even\ndef test_yes():\n    assert is_even(2)\n")[0] == 1
 
 
+@pytest.mark.parametrize("assertion,want", [("== 7", 0), ("is not None", 1)])
+def test_changed_arguments(check, assertion, want):
+    suite = f"from shop import total\ndef test_t():\n    assert total(10, off=3) {assertion}\n"
+    code, out = check({"shop.py": "def total(price):\n    return price\n"}, {"shop.py": FIXED, "tests/test_shop.py": suite})
+    assert code == want and "0 unclear" in out
+
+
+def test_type_error_raised_by_the_old_code_itself_is_proof(check):
+    suite = "from shop import total\ndef test_t():\n    total('10', 3)\n"
+    code, out = check({"shop.py": "def total(price, off):\n    return price - off\n"},
+                      {"shop.py": "def total(price, off):\n    return int(price) - off\n", "tests/test_shop.py": suite})
+    assert code == 0 and "1 proven" in out
+
+
 def test_new_class_methods(check):
     source = "class Cart:\n    def __init__(self):\n        self.items = [4, 5]\n    def total(self):\n        return sum(self.items)\n"
     real = "from new import Cart\ndef test_total():\n    assert Cart().total() == 9\n"
