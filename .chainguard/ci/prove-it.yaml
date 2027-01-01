@@ -1,12 +1,13 @@
-# Fails a pull request whose new tests would have passed without its code change.
-# Python projects tested with pytest. To make it required, remove `advisory: true`.
+# Fails a pull request whose new tests would have passed without its code change,
+# or that weakens a test to hide a failure. Python projects tested with pytest.
+# To only get a warning, add `advisory: true` next to `timeout`.
 version: 1
 environment:
   packages: [bash, git, python-3.13, py3.13-pip]
 
 checks:
   new-tests:
-    description: Runs new and changed tests against the old code. A test that still passes proves nothing.
+    description: Runs new and edited tests against the old code. A test that still passes proves nothing.
     shell: bash
     script: |
       set -eo pipefail
@@ -27,7 +28,6 @@ checks:
         done
       fi
       python .chainguard/prove-it/prove_it.py
-    advisory: true
     timeout: 15m
     network:
       egress: [pypi.org, files.pythonhosted.org]
