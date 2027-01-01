@@ -15,7 +15,7 @@ def test_discount():
 ::error file=tests/test_shop.py,line=2,title=test_discount::This test still passes when the code change is removed
 ```
 
-It also catches tests that were weakened. If the original version of an edited test fails on the pull request, but the edited version can't fail, the pull request broke something and the test was changed to hide it.
+It also catches tests that were weakened. If the original version of an edited test fails on the pull request, but the edited version can't fail, the pull request broke something and the test was changed to hide it. Removing cases from a parametrized test only gets a warning, because that is often deliberate.
 
 ## Add it to your project
 

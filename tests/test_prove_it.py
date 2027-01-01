@@ -78,6 +78,19 @@ def test_weakened_test_fails_even_next_to_a_good_one(check):
     assert code == 1 and "1 proven" in out and "1 weakened" in out
 
 
+def test_marking_a_test_xfail_is_weakening(check):
+    marked = "import pytest\n" + REAL.replace("def test", "@pytest.mark.xfail\ndef test")
+    assert check({"shop.py": FIXED, "tests/test_shop.py": REAL}, {"shop.py": BUGGY, "tests/test_shop.py": marked})[0] == 1
+
+
+def test_removing_cases_only_warns(check):
+    suite = ("import pytest\nfrom shop import total\n@pytest.mark.parametrize('off,want', [(0, 10), (3, 7)])\n"
+             "def test_total(off, want):\n    assert total(10, off) == want\n")
+    code, out = check({"shop.py": FIXED, "tests/test_shop.py": suite},
+                      {"shop.py": BUGGY, "tests/test_shop.py": suite.replace(", (3, 7)", "")})
+    assert code == 0 and "::warning file=tests/test_shop.py" in out and "Cases removed" in out
+
+
 def test_intended_behaviour_change_is_not_weakened(check):
     after = REAL.replace("== 7", "== 10")
     code, out = check({"shop.py": FIXED, "tests/test_shop.py": REAL}, {"shop.py": BUGGY, "tests/test_shop.py": after})
@@ -89,6 +102,12 @@ def test_tidied_test_is_not_weakened(check):
     code, out = check({"shop.py": FIXED, "tests/test_shop.py": REAL},
                       {"shop.py": FIXED.replace("price - off", "-off + price"), "tests/test_shop.py": after})
     assert code == 0 and "0 weakened" in out
+
+
+def test_renamed_test_is_not_new(check):
+    code, out = check({"shop.py": BUGGY, "tests/test_shop.py": FAKE},
+                      {"shop.py": FIXED, "tests/test_shop.py": FAKE.replace("test_discount", "test_price")})
+    assert code == 0 and "Skipped" in out
 
 
 def test_docstring_and_comment_changes_are_ignored(check):

@@ -75,7 +75,7 @@ def copy_generated_files(tree):
 
 
 def test_functions(source):
-    """{(class path, name): (line, fingerprint, ignored)} for every test in a file."""
+    """{(class path, name): (line, fingerprint, ignored, body)} for every test in a file."""
     found, lines = {}, source.splitlines()
 
     def walk(node, owner):
@@ -84,18 +84,22 @@ def test_functions(source):
                 walk(child, owner + (child.name,))
             elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test"):
                 body = "\n".join(lines[child.lineno - 1:child.end_lineno])
-                found[(".".join(owner), child.name)] = (child.lineno, without_docstrings(child), "prove-it: ok" in body)
+                found[(".".join(owner), child.name)] = (child.lineno, without_docstrings(child), "prove-it: ok" in body,
+                                                    [ast.dump(node) for node in child.body])
 
     walk(ast.parse(source), ())
     return found
 
 
 def changed_tests(base, status, path):
-    """{(file, class path, name): (line, whether the test is new)}"""
+    """{(file, class path, name): (line, whether the test is new, whether only its decorators changed)}"""
     new = test_functions(git("show", f"HEAD:{path}"))
     old = test_functions(git("show", f"{base}:{path}")) if status != "A" else {}
-    return {(path, *key): (line, key not in old) for key, (line, body, ignored) in new.items()
-            if not ignored and (key not in old or old[key][1] != body)}
+    # A test that was only renamed hasn't changed
+    removed = [old[key][3] for key in old if key not in new]
+    return {(path, *key): (line, key not in old, key in old and old[key][3] == body)
+            for key, (line, fingerprint, ignored, body) in new.items()
+            if not ignored and (key not in old and body not in removed or key in old and old[key][1] != fingerprint)}
 
 
 # A pytest plugin that runs only the tests we ask for, so big test files stay quick
@@ -285,9 +289,12 @@ def main():
         finally:
             git("worktree", "remove", "--force", str(tree))
 
+    # Removing cases from a parametrized test is often deliberate, so that only gets a warning
+    fewer_cases = [k for k in weakened if tests[k][2] and after.get(k) == "pass"]
+    weakened = [k for k in weakened if k not in fewer_cases]
     proven, nothing, empty, unclear, broken, skipped = [], [], [], [], [], []
     for key in sorted(tests, key=lambda k: (k[0], tests[k][0])):
-        if key in weakened:
+        if key in weakened or key in fewer_cases:
             continue
         if after.get(key) == "skip":
             skipped.append(key)
@@ -306,6 +313,9 @@ def main():
     notes = [("error", key, "The original version of this test fails on this pull request, and the edited version can't fail. "
               "It looks weakened to hide a failure. Restore the original and fix the code. "
               "If the new behaviour is intended, assert it exactly.") for key in weakened]
+    for key in fewer_cases:
+        notes.append(("warning", key, "This pull request removes cases from this test that would fail on the new code. "
+                      "Check that the behaviour they covered was meant to change."))
     for key in broken:
         notes.append(("error", key, "This test doesn't pass on the pull request, so it can't prove the change works."
                       if key in after else "This test couldn't be loaded. Check that the project's dependencies are installed."))
@@ -328,6 +338,7 @@ def main():
     summary("failed" if failed else "passed", [
         f"{len(proven)} proven, {len(nothing) + len(empty)} prove nothing, {len(unclear)} unclear, {len(broken)} not passing, {len(weakened)} weakened", "",
         *listed("🚨 Weakened, the original fails on this pull request", weakened),
+        *listed("⚠️ Cases removed that fail on this pull request", fewer_cases),
         *listed("✅ Proves the change", proven), *listed("❌ Passes without the change", nothing),
         *listed("❌ Passes with the functions emptied", empty),
         *listed("❔ Uses new code, but couldn't be judged", unclear), *listed("⚠️ Doesn't pass on this pull request", broken),
